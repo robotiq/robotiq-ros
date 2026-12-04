@@ -66,6 +66,11 @@ private:
    // on_init.
    std::string reactivate_gpio_;
 
+   // How long, in seconds, reactivateGripper waits for the hardware to report a
+   // successful recovery before giving up. Read from the reactivate_timeout
+   // parameter in on_init.
+   double reactivate_timeout_{};
+
    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reactivate_gripper_srv_;
 };
 } // namespace robotiq_controllers
