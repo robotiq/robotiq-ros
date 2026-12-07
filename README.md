@@ -505,6 +505,8 @@ A fault can also be cleared without cycling the lifecycle state, by writing to t
 
 `activation_timeout` bounds both. The old driver had no timeout and could block the transition indefinitely.
 
+The controller's `~/reactivate_gripper` service (`std_srvs/Trigger`) returns `success: true` once the response reads `1.0`. It returns `success: false`, with the reason in `message`, as soon as it cannot write either interface, or when no successful recovery is reported within `reactivate_timeout` seconds (default `20`). Keep `reactivate_timeout` longer than the driver's `activation_timeout`, which bounds the recovery itself.
+
 ### RViz
 
 Pass `launch_rviz:=true` to open RViz with the gripper model (default config from `gripper_model`: `robotiq_description/rviz/view_urdf_2f_140.rviz` for the 2F-140, `view_urdf.rviz` otherwise); the joints update live from `joint_state_broadcaster`. Override with `rvizconfig:=/path/to/your.rviz`. Args combine — e.g. `use_fake_hardware:=true launch_rviz:=true` to visualize without hardware. Running via `docker/run.sh` already forwards X11, so the RViz window displays from inside the container (if it can't connect to the display, run `xhost +local:root` on the host once).

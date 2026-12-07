@@ -28,6 +28,7 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -70,6 +71,24 @@ TEST(RobotiqActivationControllerTest, RejectsAnEmptyGpioName)
    RobotiqActivationController controller;
    EXPECT_EQ(controller_interface::return_type::ERROR,
              test_compat::init(controller, kControllerName, kUpdateRate, {rclcpp::Parameter("reactivate_gpio", "")}));
+}
+
+TEST(RobotiqActivationControllerTest, RejectsATimeoutThatIsNotAPositiveNumber)
+{
+   for(const double timeout : {0.0,
+                               -1.0,
+                               std::numeric_limits<double>::infinity(),
+                               -std::numeric_limits<double>::infinity(),
+                               std::numeric_limits<double>::quiet_NaN()})
+   {
+      RobotiqActivationController controller;
+      EXPECT_EQ(controller_interface::return_type::ERROR,
+                test_compat::init(controller,
+                                  kControllerName,
+                                  kUpdateRate,
+                                  {rclcpp::Parameter("reactivate_timeout", timeout)}))
+         << "reactivate_timeout " << timeout;
+   }
 }
 } // namespace
 } // namespace robotiq_controllers::test

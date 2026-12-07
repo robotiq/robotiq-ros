@@ -53,7 +53,6 @@ private:
    bool reactivateGripper(std_srvs::srv::Trigger::Request::SharedPtr req,
                           std_srvs::srv::Trigger::Response::SharedPtr resp);
 
-   static constexpr double ASYNC_WAITING = 2.0;
    enum CommandInterfaces
    {
       REACTIVATE_GRIPPER_CMD,
@@ -65,6 +64,11 @@ private:
    // controller names its own here. Read from the reactivate_gpio parameter in
    // on_init.
    std::string reactivate_gpio_;
+
+   // How long, in seconds, reactivateGripper waits for the hardware to report a
+   // successful recovery before giving up. Read from the reactivate_timeout
+   // parameter in on_init.
+   double reactivate_timeout_{};
 
    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reactivate_gripper_srv_;
 };

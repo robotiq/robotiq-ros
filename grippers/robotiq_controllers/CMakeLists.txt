@@ -43,6 +43,7 @@ add_library(${PROJECT_NAME} SHARED
   src/gripper_status_broadcaster.cpp
   src/normalized_position_broadcaster.cpp
   src/object_status_goal.cpp
+  src/reactivation_handshake.cpp
   src/robotiq_activation_controller.cpp
 )
 

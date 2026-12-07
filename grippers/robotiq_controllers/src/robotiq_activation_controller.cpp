@@ -28,11 +28,22 @@
 
 #include "robotiq_controllers/robotiq_activation_controller.hpp"
 
+#include <cmath>
+#include <string>
+#include <thread>
+
+#include "robotiq_controllers/reactivation_handshake.hpp"
 // Humble EOL: delete this include and call set_value / get_optional on the
 // handles directly below.
 #include "robotiq_controllers/ros2_control_compat.hpp"
 
 namespace robotiq_controllers {
+namespace {
+// Outlasts the driver's default activation_timeout (15 s), which bounds the
+// recovery itself, by a few of its read cycles.
+constexpr double kDefaultReactivateTimeout = 20.0;
+} // namespace
+
 controller_interface::InterfaceConfiguration RobotiqActivationController::command_interface_configuration() const
 {
    controller_interface::InterfaceConfiguration config;
@@ -107,6 +118,7 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn Roboti
    try
    {
       reactivate_gpio_ = auto_declare<std::string>("reactivate_gpio", "reactivate_gripper");
+      reactivate_timeout_ = auto_declare<double>("reactivate_timeout", kDefaultReactivateTimeout);
    }
    catch(const std::exception& e)
    {
@@ -118,29 +130,36 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn Roboti
       RCLCPP_ERROR(get_node()->get_logger(), "The 'reactivate_gpio' parameter is empty.");
       return LifecycleNodeInterface::CallbackReturn::ERROR;
    }
+   if(!std::isfinite(reactivate_timeout_) || reactivate_timeout_ <= 0.0)
+   {
+      RCLCPP_ERROR(get_node()->get_logger(),
+                   "The 'reactivate_timeout' parameter must be a positive number of seconds, got %f.",
+                   reactivate_timeout_);
+      return LifecycleNodeInterface::CallbackReturn::ERROR;
+   }
    return LifecycleNodeInterface::CallbackReturn::SUCCESS;
 }
 
 bool RobotiqActivationController::reactivateGripper(std_srvs::srv::Trigger::Request::SharedPtr /*req*/,
                                                     std_srvs::srv::Trigger::Response::SharedPtr resp)
 {
-   resp->success = compat::setValue(command_interfaces_[REACTIVATE_GRIPPER_RESPONSE], ASYNC_WAITING);
-   resp->success &= compat::setValue(command_interfaces_[REACTIVATE_GRIPPER_CMD], 1.0);
+   auto& request = command_interfaces_[REACTIVATE_GRIPPER_CMD];
+   auto& response = command_interfaces_[REACTIVATE_GRIPPER_RESPONSE];
+   const reactivation_handshake::Io io{
+      [&](double value) { return compat::setValue(response, value); },
+      [&](double value) { return compat::setValue(request, value); },
+      [&] { return compat::getValue(response); },
+      [] { return reactivation_handshake::Clock::now(); },
+      [](reactivation_handshake::Clock::duration period) { std::this_thread::sleep_for(period); },
+   };
+   const reactivation_handshake::Result result = reactivation_handshake::run(io, reactivate_gpio_, reactivate_timeout_);
 
-   while(true)
+   resp->success = result.success;
+   resp->message = result.message;
+   if(!result.success)
    {
-      const auto maybe_value = compat::getValue(command_interfaces_[REACTIVATE_GRIPPER_RESPONSE]);
-      if(maybe_value && maybe_value.value() != ASYNC_WAITING)
-      {
-         break;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      RCLCPP_ERROR(get_node()->get_logger(), "%s", resp->message.c_str());
    }
-   // NOTE: This was previously using get_value() and implicitly casting to bool, so keeping the old behavior.
-   // However, note that the value of this result is actually a double, so this should be revised in the future.
-   resp->success &=
-      static_cast<bool>(compat::getValue(command_interfaces_[REACTIVATE_GRIPPER_RESPONSE]).value_or(false));
-
    return resp->success;
 }
 } // namespace robotiq_controllers
