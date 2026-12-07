@@ -67,6 +67,14 @@ target_link_libraries(test_robotiq_activation_controller
   robotiq_test_support::rclcpp_gtest_main
 )
 
+ament_add_gtest(test_reactivation_handshake test_reactivation_handshake.cpp)
+target_include_directories(test_reactivation_handshake
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
+)
+target_link_libraries(test_reactivation_handshake
+  ${PROJECT_NAME}
+)
+
 ament_add_gtest(test_object_status_goal test_object_status_goal.cpp)
 target_include_directories(test_object_status_goal
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include
