@@ -688,9 +688,13 @@ hardware_interface::return_type RobotiqGripperHardwareInterface::read(const rclc
       }
       else
       {
-         // The response interface only ever reports success; a failure leaves
-         // it as it was.
-         RCLCPP_ERROR(kLogger, "The Robotiq gripper failed to recover.");
+         // 0.0 tells the waiting controller at once that the recovery failed,
+         // instead of leaving it to wait out its timeout.
+         reactivate_gripper_response_ = 0.0;
+         pushCommand(reactivate_gripper_response_);
+         RCLCPP_ERROR(kLogger,
+                      "The Robotiq gripper failed to recover: it did not report an activation within %d ms.",
+                      static_cast<int>(parameters_.activation_timeout.count()));
       }
    }
 

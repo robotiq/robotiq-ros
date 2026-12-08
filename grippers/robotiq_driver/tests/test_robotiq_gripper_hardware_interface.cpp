@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <future>
 #include <limits>
+#include <optional>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -542,6 +543,9 @@ public:
    }
 
    void requestRecovery() { setCommand(kReactivateGripperGpio, kReactivateCmdInterface, 1.0); }
+   void writeResponse(double value) { setCommand(kReactivateGripperGpio, kReactivateResponseInterface, value); }
+   std::optional<double> response() { return command(kReactivateGripperGpio, kReactivateResponseInterface); }
+   void setRecoveryTimeout(std::chrono::milliseconds timeout) { parameters_.activation_timeout = timeout; }
    void commandPosition(double position) { setCommand(joint(), hardware_interface::HW_IF_POSITION, position); }
    void commandSpeed(double speed) { setCommand(joint(), kMaxVelocityInterface, speed); }
    void commandForce(double force) { setCommand(joint(), kMaxEffortInterface, force); }
@@ -563,16 +567,35 @@ private:
 
    void setCommand(const std::string& prefix, const char* name, double value)
    {
+      hardware_interface::CommandInterface* const command = findCommand(prefix, name);
+      ASSERT_NE(nullptr, command);
+      ASSERT_TRUE(compat::setValue(*command, value));
+   }
+
+   std::optional<double> command(const std::string& prefix, const char* name)
+   {
+      const hardware_interface::CommandInterface* const command = findCommand(prefix, name);
+      if(command == nullptr)
+      {
+         return std::nullopt;
+      }
+      return compat::getValue(*command);
+   }
+
+   //! The exported command interface prefix/name; fails the test and returns
+   //! nullptr if there is none.
+   hardware_interface::CommandInterface* findCommand(const std::string& prefix, const char* name)
+   {
       const std::string full_name = prefix + "/" + name;
       for(auto& command : commands_)
       {
          if(handle(command).get_name() == full_name)
          {
-            ASSERT_TRUE(compat::setValue(handle(command), value));
-            return;
+            return &handle(command);
          }
       }
-      FAIL() << full_name << " is not exported";
+      ADD_FAILURE() << full_name << " is not exported";
+      return nullptr;
    }
 
 #ifdef ROBOTIQ_DRIVER_INTERFACES_OWN_VALUES
@@ -646,6 +669,41 @@ TEST(TestRobotiqGripperHardwareInterface, WriteIsSuppressedDuringARecovery)
    gripper.commandPosition(0.7929);
    EXPECT_EQ(hardware_interface::return_type::OK, gripper.write(rclcpp::Time{0}, rclcpp::Duration::from_seconds(0.01)));
    EXPECT_EQ(before, gripper.commandedPositionRegister()) << "write() reached the gripper during a recovery";
+
+   EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_deactivate(state));
+   EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_cleanup(state));
+}
+
+/**
+ * A recovery that fails reports 0.0 on the response, so the activation
+ * controller's service answers at once instead of waiting out its timeout.
+ * The recovery gets no time at all, so the SDK refuses to start the handshake
+ * and the recovery times out.
+ */
+TEST(TestRobotiqGripperHardwareInterface, AFailedRecoveryReportsZeroOnTheResponse)
+{
+   RecoveringGripper gripper;
+   const rclcpp_lifecycle::State state;
+   using CallbackReturn = RobotiqGripperHardwareInterface::CallbackReturn;
+
+   ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_configure(state));
+   ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_activate(state));
+
+   gripper.setRecoveryTimeout(std::chrono::milliseconds{0});
+   // Pending, as the activation controller leaves it before raising the request.
+   gripper.writeResponse(2.0);
+   gripper.requestRecovery();
+
+   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+   do
+   {
+      ASSERT_EQ(hardware_interface::return_type::OK,
+                gripper.read(rclcpp::Time{0}, rclcpp::Duration::from_seconds(0.01)));
+      std::this_thread::sleep_for(std::chrono::milliseconds{5});
+   } while(gripper.recoveryInFlight() && std::chrono::steady_clock::now() < deadline);
+
+   ASSERT_FALSE(gripper.recoveryInFlight()) << "the recovery never finished";
+   EXPECT_EQ(0.0, gripper.response().value_or(-1.0)) << "the failed recovery was not reported";
 
    EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_deactivate(state));
    EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_cleanup(state));

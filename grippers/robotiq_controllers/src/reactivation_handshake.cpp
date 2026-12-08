@@ -43,10 +43,10 @@ Result run(const Io& io, const std::string& gpio, double timeout)
       return {false, "Could not write " + gpio + "/reactivate_gripper_cmd; the reactivation was not requested."};
    }
 
-   // The hardware writes the response only once the recovery succeeds; a
-   // failed recovery leaves it pending, so the wait needs a bound. Compared in
-   // double seconds: any finite timeout fits, where a cast to the clock's
-   // integer ticks would overflow.
+   // The hardware answers 1.0 or 0.0 once the recovery ends, but a hardware
+   // interface that never answers would leave it pending, so the wait needs a
+   // bound. Compared in double seconds: any finite timeout fits, where a cast
+   // to the clock's integer ticks would overflow.
    const Clock::time_point start = io.now();
    const std::chrono::duration<double> limit{timeout};
    std::optional<double> response = io.read_response();
