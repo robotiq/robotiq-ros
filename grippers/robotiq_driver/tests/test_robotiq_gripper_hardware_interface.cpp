@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <future>
 #include <limits>
+#include <optional>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -542,6 +543,9 @@ public:
    }
 
    void requestRecovery() { setCommand(kReactivateGripperGpio, kReactivateCmdInterface, 1.0); }
+   void writeResponse(double value) { setCommand(kReactivateGripperGpio, kReactivateResponseInterface, value); }
+   std::optional<double> response() const { return command(kReactivateGripperGpio, kReactivateResponseInterface); }
+   void setRecoveryTimeout(std::chrono::milliseconds timeout) { parameters_.activation_timeout = timeout; }
    void commandPosition(double position) { setCommand(joint(), hardware_interface::HW_IF_POSITION, position); }
    void commandSpeed(double speed) { setCommand(joint(), kMaxVelocityInterface, speed); }
    void commandForce(double force) { setCommand(joint(), kMaxEffortInterface, force); }
@@ -575,6 +579,20 @@ private:
       FAIL() << full_name << " is not exported";
    }
 
+   std::optional<double> command(const std::string& prefix, const char* name) const
+   {
+      const std::string full_name = prefix + "/" + name;
+      for(const auto& command : commands_)
+      {
+         if(handle(command).get_name() == full_name)
+         {
+            return compat::getValue(handle(command));
+         }
+      }
+      ADD_FAILURE() << full_name << " is not exported";
+      return std::nullopt;
+   }
+
 #ifdef ROBOTIQ_DRIVER_INTERFACES_OWN_VALUES
    static hardware_interface::CommandInterface& handle(const hardware_interface::CommandInterface::SharedPtr& command)
    {
@@ -585,6 +603,11 @@ private:
 #else
    // Humble EOL: delete this branch.
    static hardware_interface::CommandInterface& handle(hardware_interface::CommandInterface& command)
+   {
+      return command;
+   }
+
+   static const hardware_interface::CommandInterface& handle(const hardware_interface::CommandInterface& command)
    {
       return command;
    }
@@ -646,6 +669,41 @@ TEST(TestRobotiqGripperHardwareInterface, WriteIsSuppressedDuringARecovery)
    gripper.commandPosition(0.7929);
    EXPECT_EQ(hardware_interface::return_type::OK, gripper.write(rclcpp::Time{0}, rclcpp::Duration::from_seconds(0.01)));
    EXPECT_EQ(before, gripper.commandedPositionRegister()) << "write() reached the gripper during a recovery";
+
+   EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_deactivate(state));
+   EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_cleanup(state));
+}
+
+/**
+ * A recovery that fails reports 0.0 on the response, so the activation
+ * controller's service answers at once instead of waiting out its timeout.
+ * The recovery gets far less time than the slowed-down handshake needs, so it
+ * times out.
+ */
+TEST(TestRobotiqGripperHardwareInterface, AFailedRecoveryReportsZeroOnTheResponse)
+{
+   RecoveringGripper gripper;
+   const rclcpp_lifecycle::State state;
+   using CallbackReturn = RobotiqGripperHardwareInterface::CallbackReturn;
+
+   ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_configure(state));
+   ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_activate(state));
+
+   gripper.setRecoveryTimeout(std::chrono::milliseconds{1});
+   // Pending, as the activation controller leaves it before raising the request.
+   gripper.writeResponse(2.0);
+   gripper.requestRecovery();
+
+   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+   do
+   {
+      ASSERT_EQ(hardware_interface::return_type::OK,
+                gripper.read(rclcpp::Time{0}, rclcpp::Duration::from_seconds(0.01)));
+      std::this_thread::sleep_for(std::chrono::milliseconds{5});
+   } while(gripper.recoveryInFlight() && std::chrono::steady_clock::now() < deadline);
+
+   ASSERT_FALSE(gripper.recoveryInFlight()) << "the recovery never finished";
+   EXPECT_EQ(0.0, gripper.response().value_or(-1.0)) << "the failed recovery was not reported";
 
    EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_deactivate(state));
    EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_cleanup(state));
