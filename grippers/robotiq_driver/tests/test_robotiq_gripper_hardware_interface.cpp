@@ -544,7 +544,7 @@ public:
 
    void requestRecovery() { setCommand(kReactivateGripperGpio, kReactivateCmdInterface, 1.0); }
    void writeResponse(double value) { setCommand(kReactivateGripperGpio, kReactivateResponseInterface, value); }
-   std::optional<double> response() const { return command(kReactivateGripperGpio, kReactivateResponseInterface); }
+   std::optional<double> response() { return command(kReactivateGripperGpio, kReactivateResponseInterface); }
    void setRecoveryTimeout(std::chrono::milliseconds timeout) { parameters_.activation_timeout = timeout; }
    void commandPosition(double position) { setCommand(joint(), hardware_interface::HW_IF_POSITION, position); }
    void commandSpeed(double speed) { setCommand(joint(), kMaxVelocityInterface, speed); }
@@ -567,30 +567,35 @@ private:
 
    void setCommand(const std::string& prefix, const char* name, double value)
    {
+      hardware_interface::CommandInterface* const command = findCommand(prefix, name);
+      ASSERT_NE(nullptr, command);
+      ASSERT_TRUE(compat::setValue(*command, value));
+   }
+
+   std::optional<double> command(const std::string& prefix, const char* name)
+   {
+      const hardware_interface::CommandInterface* const command = findCommand(prefix, name);
+      if(command == nullptr)
+      {
+         return std::nullopt;
+      }
+      return compat::getValue(*command);
+   }
+
+   //! The exported command interface prefix/name; fails the test and returns
+   //! nullptr if there is none.
+   hardware_interface::CommandInterface* findCommand(const std::string& prefix, const char* name)
+   {
       const std::string full_name = prefix + "/" + name;
       for(auto& command : commands_)
       {
          if(handle(command).get_name() == full_name)
          {
-            ASSERT_TRUE(compat::setValue(handle(command), value));
-            return;
-         }
-      }
-      FAIL() << full_name << " is not exported";
-   }
-
-   std::optional<double> command(const std::string& prefix, const char* name) const
-   {
-      const std::string full_name = prefix + "/" + name;
-      for(const auto& command : commands_)
-      {
-         if(handle(command).get_name() == full_name)
-         {
-            return compat::getValue(handle(command));
+            return &handle(command);
          }
       }
       ADD_FAILURE() << full_name << " is not exported";
-      return std::nullopt;
+      return nullptr;
    }
 
 #ifdef ROBOTIQ_DRIVER_INTERFACES_OWN_VALUES
@@ -603,11 +608,6 @@ private:
 #else
    // Humble EOL: delete this branch.
    static hardware_interface::CommandInterface& handle(hardware_interface::CommandInterface& command)
-   {
-      return command;
-   }
-
-   static const hardware_interface::CommandInterface& handle(const hardware_interface::CommandInterface& command)
    {
       return command;
    }
@@ -677,8 +677,8 @@ TEST(TestRobotiqGripperHardwareInterface, WriteIsSuppressedDuringARecovery)
 /**
  * A recovery that fails reports 0.0 on the response, so the activation
  * controller's service answers at once instead of waiting out its timeout.
- * The recovery gets far less time than the slowed-down handshake needs, so it
- * times out.
+ * The recovery gets no time at all, so the SDK refuses to start the handshake
+ * and the recovery times out.
  */
 TEST(TestRobotiqGripperHardwareInterface, AFailedRecoveryReportsZeroOnTheResponse)
 {
@@ -689,7 +689,7 @@ TEST(TestRobotiqGripperHardwareInterface, AFailedRecoveryReportsZeroOnTheRespons
    ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_configure(state));
    ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_activate(state));
 
-   gripper.setRecoveryTimeout(std::chrono::milliseconds{1});
+   gripper.setRecoveryTimeout(std::chrono::milliseconds{0});
    // Pending, as the activation controller leaves it before raising the request.
    gripper.writeResponse(2.0);
    gripper.requestRecovery();
