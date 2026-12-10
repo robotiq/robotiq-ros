@@ -179,6 +179,22 @@ Two things to leave alone:
   them; a maintainer moves the pins to a release tag before a release (see
   [The SDKs](#the-sdks)).
 
+## Releasing
+
+Maintainers only. A release is one version for every package (see [Versioning](README.md#versioning)):
+
+1. Move every SDK pin to a robotiq-sdk release tag, run `dev/version.py --set X.Y.Z`, add a section to each package's `CHANGELOG.rst`, and merge that as one PR.
+2. Tag its merge commit with an annotated `vX.Y.Z` tag, push the tag, and publish the GitHub release from it. The *Release* workflow checks the tag.
+3. Release to the ROS build farm, once per distro:
+
+   ```bash
+   bloom-release --rosdistro <distro> robotiq-ros
+   ```
+
+   bloom pushes to the release repository, [ros2-gbp/robotiq-ros-release](https://github.com/ros2-gbp/robotiq-ros-release), and opens a pull request on [ros/rosdistro](https://github.com/ros/rosdistro). Pushing needs membership of the ros2-gbp `robotiq` team. The binaries reach the ROS apt repositories at the distro's next sync.
+
+The release repository already holds one track per distro. Each track takes the `v:{version}` tag, and a `<distro>.ignored` file there keeps `robotiq_hardware_tests` out of the release. A distro without a track yet takes `--new-track`, where bloom asks for the track settings: name `robotiq-ros`, upstream `https://github.com/robotiq/robotiq-ros.git`, release tag `v:{version}`, devel branch `main`, defaults for the rest. Add its `<distro>.ignored` to the release repository's `master` branch first.
+
 ## Licensing and copyright
 
 The repository is BSD-3-Clause. By contributing you agree your contribution is
