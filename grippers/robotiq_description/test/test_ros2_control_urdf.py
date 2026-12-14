@@ -347,29 +347,32 @@ def test_the_hand_e_joint_is_0_open_and_closes_as_it_grows():
     assert pad_gap(0.025) == pytest.approx(0.0)
 
 
-GAZEBO_C10 = """<?xml version="1.0"?>
-<robot xmlns:xacro="http://wiki.ros.org/xacro" name="gazebo_c10">
+MACRO_CALL = """<?xml version="1.0"?>
+<robot xmlns:xacro="http://wiki.ros.org/xacro" name="macro_call">
     <xacro:include filename="{include}" />
     <link name="world" />
-    <xacro:robotiq_gripper name="Gripper" prefix="" parent="world" sim_gazebo="true"
-        use_fake_hardware="false">
+    <xacro:robotiq_gripper name="Gripper" prefix="" parent="world" {arguments}>
         <origin xyz="0 0 0" rpy="0 0 0" />
     </xacro:robotiq_gripper>
 </robot>
 """
 
 
-LIMIT_ARGUMENTS_C10 = """<?xml version="1.0"?>
-<robot xmlns:xacro="http://wiki.ros.org/xacro" name="limits_c10">
-    <xacro:include filename="{include}" />
-    <link name="world" />
-    <xacro:robotiq_gripper name="Gripper" prefix="" parent="world"
-        use_fake_hardware="false" gripper_max_speed="0.05" gripper_max_force="100.0"
-        gripper_closed_position="0.01">
-        <origin xyz="0 0 0" rpy="0 0 0" />
-    </xacro:robotiq_gripper>
-</robot>
-"""
+def expand_macro(tmp_path, macro, arguments):
+    """Call `macro` with `arguments`; return its <ros2_control> and xacro's stderr."""
+    description = tmp_path / "macro_call.urdf.xacro"
+    description.write_text(
+        MACRO_CALL.format(include=URDF_DIR / macro, arguments=arguments)
+    )
+    result = subprocess.run(
+        ["xacro", str(description)], capture_output=True, text=True, check=True
+    )
+    return ET.fromstring(result.stdout).find("ros2_control"), result.stderr
+
+
+def macro_of(model):
+    """The macro file behind the top-level `model`."""
+    return model.replace("_gripper.urdf.xacro", "_macro.urdf.xacro")
 
 
 @requires_xacro
@@ -377,19 +380,32 @@ def test_the_hand_e_c10_macro_takes_the_driver_limit_arguments_like_the_other_mo
     tmp_path,
 ):
     # A user xacro that passes them to any other model must work with this one too.
-    description = tmp_path / "limits.urdf.xacro"
-    description.write_text(
-        LIMIT_ARGUMENTS_C10.format(
-            include=URDF_DIR / "robotiq_hand_e_c10_macro.urdf.xacro"
-        )
+    ros2_control, _ = expand_macro(
+        tmp_path,
+        "robotiq_hand_e_c10_macro.urdf.xacro",
+        'use_fake_hardware="false" gripper_max_speed="0.05" '
+        'gripper_max_force="100.0" gripper_closed_position="0.01"',
     )
-    result = subprocess.run(
-        ["xacro", str(description)], capture_output=True, text=True, check=True
-    )
-    ros2_control = ET.fromstring(result.stdout).find("ros2_control")
     assert hardware_param(ros2_control, "gripper_max_speed") == "0.05"
     assert hardware_param(ros2_control, "gripper_max_force") == "100.0"
     assert hardware_param(ros2_control, "gripper_closed_position") == "0.01"
+
+
+@requires_xacro
+@pytest.mark.parametrize("model", MODELS)
+def test_asynchronous_activation_reaches_the_driver_only_when_set(model, tmp_path):
+    def param(arguments):
+        ros2_control, _ = expand_macro(tmp_path, macro_of(model), arguments)
+        return hardware_param(ros2_control, "asynchronous_activation")
+
+    on = 'asynchronous_activation="true"'
+    off = 'asynchronous_activation="false"'
+    real = 'use_fake_hardware="false"'
+    assert param(f"{real} {on}") == "true"
+    # Left out otherwise, so existing descriptions expand as before.
+    assert param(real) is None
+    assert param(f"{real} {off}") is None
+    assert param(f'use_fake_hardware="true" {on}') is None
 
 
 @requires_xacro
@@ -403,14 +419,9 @@ def test_the_hand_e_c10_followers_are_declared_for_gazebo_only(tmp_path):
     assert followers.isdisjoint(joints_of(expand(model, False)))
     assert followers.isdisjoint(joints_of(expand(model, True)))
 
-    description = tmp_path / "gazebo.urdf.xacro"
-    description.write_text(
-        GAZEBO_C10.format(include=URDF_DIR / "robotiq_hand_e_c10_macro.urdf.xacro")
+    ros2_control, _ = expand_macro(
+        tmp_path, macro_of(model), 'sim_gazebo="true" use_fake_hardware="false"'
     )
-    result = subprocess.run(
-        ["xacro", str(description)], capture_output=True, text=True, check=True
-    )
-    ros2_control = ET.fromstring(result.stdout).find("ros2_control")
     assert followers <= joints_of(ros2_control)
 
 
@@ -687,7 +698,7 @@ def test_two_prefixed_grippers_declare_distinct_interfaces(
     # Issue #131: the reactivate_gripper GPIO used to ignore the prefix, so a
     # second gripper redeclared the first one's interfaces and the resource
     # manager refused the description.
-    macro = URDF_DIR / model.replace("_gripper.urdf.xacro", "_macro.urdf.xacro")
+    macro = URDF_DIR / macro_of(model)
     args = f'use_fake_hardware="{str(use_fake_hardware).lower()}"'
     description = tmp_path / "two_grippers.urdf.xacro"
     description.write_text(TWO_GRIPPERS.format(macro=macro, args=args))
@@ -767,29 +778,6 @@ def test_deprecated_isaac_arguments_still_select_the_plugin_and_warn(model):
     assert "deprecated" not in xacro_stderr(model, TOPIC_BASED_ARG)
 
 
-MACRO_CALL = """<?xml version="1.0"?>
-<robot xmlns:xacro="http://wiki.ros.org/xacro" name="macro_call">
-    <xacro:include filename="{include}" />
-    <link name="world" />
-    <xacro:robotiq_gripper name="Gripper" prefix="" parent="world" {arguments}>
-        <origin xyz="0 0 0" rpy="0 0 0" />
-    </xacro:robotiq_gripper>
-</robot>
-"""
-
-
-def expand_macro(tmp_path, macro, arguments):
-    description = tmp_path / "macro_call.urdf.xacro"
-    description.write_text(
-        MACRO_CALL.format(include=URDF_DIR / macro, arguments=arguments)
-    )
-    result = subprocess.run(
-        ["xacro", str(description)], capture_output=True, text=True, check=True
-    )
-    block = ET.fromstring(result.stdout).find("ros2_control")
-    return ET.tostring(block), result.stderr
-
-
 @requires_xacro
 @pytest.mark.parametrize(
     "macro", ["robotiq_2f_85_macro.urdf.xacro", "robotiq_2f_140_macro.urdf.xacro"]
@@ -810,7 +798,7 @@ def test_picknik_0_0_1_arguments_expand_like_their_current_names_and_warn(
     # Clearpath, Husarion and Kinova's Humble release call the macro with these.
     deprecated_block, deprecated_stderr = expand_macro(tmp_path, macro, deprecated)
     current_block, current_stderr = expand_macro(tmp_path, macro, current)
-    assert deprecated_block == current_block
+    assert ET.tostring(deprecated_block) == ET.tostring(current_block)
     assert "deprecated" in deprecated_stderr
     assert "deprecated" not in current_stderr
 
