@@ -121,12 +121,13 @@ std::string describeLink(const Robotiq::ConnectionConfig& connection)
    return text.str();
 }
 
-// A recovery future stays valid from launch until read() consumes its result,
-// so `valid()` alone answers "is a recovery outstanding"; this answers the
-// narrower "has it finished".
-bool hasFinished(const std::future<Robotiq::ActivationResult>& recovery)
+// A recovery or activation future stays valid from launch until read()
+// consumes its result, so `valid()` alone answers "is one outstanding"; this
+// answers the narrower "has it finished".
+template <class Result>
+bool hasFinished(const std::future<Result>& future)
 {
-   return recovery.valid() && recovery.wait_for(std::chrono::seconds{0}) == std::future_status::ready;
+   return future.valid() && future.wait_for(std::chrono::seconds{0}) == std::future_status::ready;
 }
 
 // gripper_speed_multiplier is a fraction of the register range, so it spans
@@ -261,11 +262,21 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn Roboti
 {
    RCLCPP_DEBUG(kLogger, "on_cleanup");
 
-   // An in-flight recovery borrows the gripper; let it finish first.
+   // An in-flight recovery or activation borrows the gripper; let it finish
+   // first.
    if(recovery_.valid())
    {
       recovery_.wait();
       recovery_ = {};
+   }
+   if(activation_.valid())
+   {
+      RCLCPP_WARN(kLogger,
+                  "The gripper is still activating; cleaning up waits for the activation to finish, and the "
+                  "controller manager serves no hardware meanwhile.");
+      activation_.wait();
+      activation_ = {};
+      answerReactivationRequest(false);
    }
    gripper_.reset();
 
@@ -489,6 +500,93 @@ void RobotiqGripperHardwareInterface::pushStates() {}
 void RobotiqGripperHardwareInterface::pushCommand(const double& /*command*/) {}
 #endif
 
+std::optional<Robotiq::StampedExchange> RobotiqGripperHardwareInterface::activateGripper(
+   Robotiq::GripperCommand command) const
+{
+   beforeActivation();
+
+   // recoverFromFault(), not activate(): the manual's reset handshake, which
+   // clears a latched fault and runs the calibration sweep. Activating
+   // therefore releases any grip and sweeps the fingers.
+   const Robotiq::ActivationResult result = Robotiq::recoverFromFault(*gripper_, parameters_.activation_timeout);
+   if(result != Robotiq::ActivationResult::Activated)
+   {
+      // recoverFromFault() reports only Activated or Timeout.
+      RCLCPP_FATAL(kLogger,
+                   "Failed to communicate with the Robotiq gripper: activation did not complete within %d ms.",
+                   static_cast<int>(parameters_.activation_timeout.count()));
+      return std::nullopt;
+   }
+
+   // Activation completes with the fingers closed, and the gripper re-opens them
+   // afterwards on its own. Command that move instead of waiting it out: the
+   // courtesy move runs with rGTO clear, and gOBJ only describes motion while
+   // rGTO is set, so it reads "moving" throughout and never settles. Commanding
+   // sets rGTO and makes gOBJ mean what the SDK's move_gripper example relies on.
+   //
+   // Something has to wait for it either way. Publishing a position mid-move
+   // hands a controller that seeds its hold target from the position state —
+   // both gripper_controllers and parallel_gripper_controller do — a half-closed
+   // pose to latch, which stops the fingers there.
+   const uint8_t post_activation_position = parameters_.profile.openPosition;
+   command.positionRequest = post_activation_position;
+   command.action.set(Robotiq::ActionRequestBit::GoTo);
+   gripper_->setCommand(command);
+
+   if(!Robotiq::waitForPositionEcho(*gripper_, post_activation_position, kCommandEchoTimeout))
+   {
+      RCLCPP_WARN(kLogger, "The gripper never echoed the post-activation position request.");
+   }
+   else if(!Robotiq::waitForObjectDetection(*gripper_, Robotiq::ObjectDetection::Moving, kMotionStartTimeout))
+   {
+      RCLCPP_DEBUG(kLogger, "No motion seen after the post-activation command; the fingers may already be there.");
+   }
+
+   if(std::optional<Robotiq::StampedExchange> settled = Robotiq::waitForMotionEnd(*gripper_, kMotionTimeout))
+   {
+      return settled;
+   }
+   RCLCPP_WARN(kLogger,
+               "The gripper had not settled %d ms after the post-activation command; publishing its position anyway.",
+               static_cast<int>(std::chrono::milliseconds{kMotionTimeout}.count()));
+   // When neither the echo nor the motion was seen, the most recent exchange
+   // may predate setCommand() above; the process image holds what was sent.
+   Robotiq::StampedExchange latest = gripper_->getMostRecentStampedExchange();
+   latest.command = gripper_->getCommand();
+   return latest;
+}
+
+void RobotiqGripperHardwareInterface::applyActivation(const Robotiq::StampedExchange& settled)
+{
+   command_ = settled.command;
+
+   // Seed both sides from that settled reading so the first exported state, and
+   // any hold target derived from it, describe where the fingers actually are.
+   const Robotiq::GripperStatus& status = settled.status;
+   gripper_position_ = jointPositionFromRegister(status.position, parameters_.closed_position, parameters_.profile);
+   gripper_velocity_ = 0.0;
+   gripper_motor_current_ = Robotiq::units::motorCurrentFromRegister(status.current);
+   gripper_object_status_ = static_cast<double>(status.gripperStatus.objectDetection());
+   gripper_fault_ = {gripperFaultFromRegister(status.faultStatus),
+                     gripperFaultSeverityFromRegister(status.faultStatus)};
+   gripper_position_command_ = gripper_position_;
+   pushStates();
+   pushCommand(gripper_position_command_);
+
+   RCLCPP_INFO(kLogger, "Robotiq Gripper successfully activated!");
+}
+
+void RobotiqGripperHardwareInterface::answerReactivationRequest(bool activated)
+{
+   if(!reactivation_requested_during_activation_)
+   {
+      return;
+   }
+   reactivation_requested_during_activation_ = false;
+   reactivate_gripper_response_ = activated ? 1.0 : 0.0;
+   pushCommand(reactivate_gripper_response_);
+}
+
 hardware_interface::CallbackReturn RobotiqGripperHardwareInterface::on_activate(
    const rclcpp_lifecycle::State& /*previous_state*/)
 {
@@ -508,66 +606,40 @@ hardware_interface::CallbackReturn RobotiqGripperHardwareInterface::on_activate(
       gripper_position_command_ = 0;
    }
 
-   // recoverFromFault(), not activate(): the manual's reset handshake, which
-   // clears a latched fault and runs the calibration sweep. Activating
-   // therefore releases any grip and sweeps the fingers.
-   const Robotiq::ActivationResult result = Robotiq::recoverFromFault(*gripper_, parameters_.activation_timeout);
-   if(result != Robotiq::ActivationResult::Activated)
+   if(!parameters_.asynchronous_activation)
    {
-      // recoverFromFault() reports only Activated or Timeout.
-      RCLCPP_FATAL(kLogger,
-                   "Failed to communicate with the Robotiq gripper: activation did not complete within %d ms.",
-                   static_cast<int>(parameters_.activation_timeout.count()));
-      return CallbackReturn::ERROR;
+      const std::optional<Robotiq::StampedExchange> settled = activateGripper(command_);
+      if(!settled)
+      {
+         return CallbackReturn::ERROR;
+      }
+      applyActivation(*settled);
+      return CallbackReturn::SUCCESS;
    }
 
-   // Activation completes with the fingers closed, and the gripper re-opens them
-   // afterwards on its own. Command that move instead of waiting it out: the
-   // courtesy move runs with rGTO clear, and gOBJ only describes motion while
-   // rGTO is set, so it reads "moving" throughout and never settles. Commanding
-   // sets rGTO and makes gOBJ mean what the SDK's move_gripper example relies on.
+   // The activation blocks for the calibration sweep, during which the
+   // controller manager would serve no other hardware either. Run it off the
+   // control loop and let read() complete it.
    //
-   // Something has to wait for it either way. Publishing a position mid-move
-   // hands a controller that seeds its hold target from the position state —
-   // both gripper_controllers and parallel_gripper_controller do — a half-closed
-   // pose to latch, which stops the fingers there.
-   const uint8_t post_activation_position = parameters_.profile.openPosition;
-   command_.positionRequest = post_activation_position;
-   command_.action.set(Robotiq::ActionRequestBit::GoTo);
-   gripper_->setCommand(command_);
-
-   if(!Robotiq::waitForPositionEcho(*gripper_, post_activation_position, kCommandEchoTimeout))
-   {
-      RCLCPP_WARN(kLogger, "The gripper never echoed the post-activation position request.");
-   }
-   else if(!Robotiq::waitForObjectDetection(*gripper_, Robotiq::ObjectDetection::Moving, kMotionStartTimeout))
-   {
-      RCLCPP_DEBUG(kLogger, "No motion seen after the post-activation command; the fingers may already be there.");
-   }
-
-   const std::optional<Robotiq::StampedExchange> settled = Robotiq::waitForMotionEnd(*gripper_, kMotionTimeout);
-   if(!settled)
-   {
-      RCLCPP_WARN(kLogger,
-                  "The gripper had not settled %d ms after the post-activation command; publishing its position "
-                  "anyway.",
-                  static_cast<int>(std::chrono::milliseconds{kMotionTimeout}.count()));
-   }
-   const Robotiq::GripperStatus status = settled ? settled->status : gripper_->getStatus();
-
-   // Seed both sides from that settled reading so the first exported state, and
-   // any hold target derived from it, describe where the fingers actually are.
-   gripper_position_ = jointPositionFromRegister(status.position, parameters_.closed_position, parameters_.profile);
+   // Until then, publish the open position, where the activation ends. It is a
+   // placeholder, not a reading: the fingers close and re-open meanwhile, for
+   // about two seconds. The alternatives are worse: a controller activated in
+   // the window seeds its hold target from the position state, so the real
+   // position would latch a half-closed target and drive the fingers back to
+   // it, and NaN breaks TF. The other states read NaN, "no reading", until the
+   // activation completes, rather than what a previous activation left.
+   gripper_position_ =
+      jointPositionFromRegister(parameters_.profile.openPosition, parameters_.closed_position, parameters_.profile);
    gripper_velocity_ = 0.0;
-   gripper_motor_current_ = Robotiq::units::motorCurrentFromRegister(status.current);
-   gripper_object_status_ = static_cast<double>(status.gripperStatus.objectDetection());
-   gripper_fault_ = {gripperFaultFromRegister(status.faultStatus),
-                     gripperFaultSeverityFromRegister(status.faultStatus)};
+   gripper_motor_current_ = std::numeric_limits<double>::quiet_NaN();
+   gripper_object_status_ = std::numeric_limits<double>::quiet_NaN();
+   gripper_fault_ = FaultState{};
    gripper_position_command_ = gripper_position_;
    pushStates();
    pushCommand(gripper_position_command_);
 
-   RCLCPP_INFO(kLogger, "Robotiq Gripper successfully activated!");
+   RCLCPP_INFO(kLogger, "Activating the Robotiq gripper in the background.");
+   activation_ = std::async(std::launch::async, [this, command = command_] { return activateGripper(command); });
    return CallbackReturn::SUCCESS;
 }
 
@@ -583,6 +655,21 @@ hardware_interface::CallbackReturn RobotiqGripperHardwareInterface::on_deactivat
    if(recovery_.valid())
    {
       recovery_.wait();
+   }
+   // The same holds for an activation still running in the background. Its
+   // outcome no longer matters: the reset below undoes it. The SDK cannot
+   // cancel it, so the transition, and with it the controller manager, waits
+   // for the rest of it.
+   if(activation_.valid())
+   {
+      RCLCPP_WARN(kLogger,
+                  "The gripper is still activating; deactivating waits for the activation to finish, and the "
+                  "controller manager serves no hardware meanwhile.");
+      activation_.wait();
+      activation_ = {};
+      // The reset below undoes the activation, so a request it was to answer
+      // did not leave the gripper activated.
+      answerReactivationRequest(false);
    }
 
    if(gripper_)
@@ -618,6 +705,37 @@ hardware_interface::return_type RobotiqGripperHardwareInterface::read(const rclc
 
    // The only command read() acts on; write() pulls the others.
    pullCommand(reactivate_gripper_cmd_);
+
+   if(activation_.valid())
+   {
+      if(!hasFinished(activation_))
+      {
+         // The handshake drives rACT itself, so a recovery cannot run over it.
+         // It is the same reset handshake, though, so its result answers the
+         // request.
+         if(!std::isnan(reactivate_gripper_cmd_))
+         {
+            reactivate_gripper_cmd_ = NO_NEW_CMD_;
+            pushCommand(reactivate_gripper_cmd_);
+            reactivation_requested_during_activation_ = true;
+            RCLCPP_INFO(kLogger,
+                        "The gripper is still activating; the activation's result answers the reactivation request.");
+         }
+         // Keep publishing the position the activation ends at, not the
+         // fingers sweeping through their range.
+         pushStates();
+         return hardware_interface::return_type::OK;
+      }
+
+      const std::optional<Robotiq::StampedExchange> settled = activation_.get();
+      activation_ = {};
+      answerReactivationRequest(settled.has_value());
+      if(!settled)
+      {
+         return hardware_interface::return_type::ERROR;
+      }
+      applyActivation(*settled);
+   }
 
    const Robotiq::GripperStatus status = gripper_->getStatus();
    const Robotiq::ConnectionState connection = gripper_->connectionState();
@@ -712,9 +830,9 @@ hardware_interface::return_type RobotiqGripperHardwareInterface::write(const rcl
 
    pullCommands();
 
-   // The recovery handshake drives rACT itself; commanding over it would
-   // abort the reset half-way through.
-   if(recovery_.valid())
+   // The recovery and activation handshakes drive rACT themselves; commanding
+   // over them would abort the reset half-way through.
+   if(recovery_.valid() || activation_.valid())
    {
       return hardware_interface::return_type::OK;
    }

@@ -426,7 +426,7 @@ The same values reach a controller as state interfaces. `robotiq_driver` exports
 | `gripper_fault` | — | gFLT as the manual numbers it: `0` none, `5` action delayed, `7` activation required, `8` over temperature, `9` no communication, `10` under voltage, `11` automatic release running, `12` internal fault, `13` activation fault, `14` overcurrent, `15` automatic release complete. The register is four bits wide, so `1`, `2`, `3`, `4` and `6` can also arrive; they are undefined faults, not "no fault" |
 | `gripper_fault_severity` | — | How bad the gripper fault is: `0` none, `1` warning, `2` minor, `3` major. A major fault clears only on a reactivation. An undefined code reports `3`, so a switch over the codes above cannot silently drop one |
 
-All six read `NaN` until the component is activated; activation seeds them from the gripper's first settled status read, and `read()` refreshes them every cycle after that. The sentinel matters most for `object_status`, where every value in range is meaningful — `0` is "moving", not "no reading" — so `NaN` is the only way to say the gripper has not answered yet. Test for it before comparing against `0`..`3`.
+All six read `NaN` until the component is activated; activation seeds them from the gripper's first settled status read, and `read()` refreshes them every cycle after that. With `asynchronous_activation`, `position` reads the open position and `velocity` reads `0.0` from the start of the activation, and the other four read `NaN` until it completes — see [Activation, faults and recovery](#activation-faults-and-recovery). The sentinel matters most for `object_status`, where every value in range is meaningful — `0` is "moving", not "no reading" — so `NaN` is the only way to say the gripper has not answered yet. Test for it before comparing against `0`..`3`.
 
 `motor_current` is motor current, **not** grip force, and it is not convertible to one.
 
@@ -452,6 +452,7 @@ None of the four beyond `position` and `velocity` are `ros2_control` standard in
 | `slave_address` | `0x09` | Modbus slave address; `0x09` as the manual prints it, a bare number as the decimal it looks like. Must match the address set in the Robotiq User Interface (*Modbus RTU Parameters*) |
 | `connection_frequency` | `100` | Rate of the SDK's background exchange cycle, in Hz; `0` free-runs |
 | `activation_timeout` | `15` | Seconds allowed for activation and for fault recovery |
+| `asynchronous_activation` | `false` | Activate the gripper off the control loop instead of blocking the transition to active — see [Activation, faults and recovery](#activation-faults-and-recovery). Read like `use_dummy` |
 | `gripper_max_speed` | from `gripper_profile` | The speed at rSP `255`. rSP spans the SDK profile's speed range: as is on the 2F models, halved on the Hand-E family, whose joint is one finger. rSP `0` is the gripper's slowest motion, not a standstill, so a request below it lands on rSP `0`. Set `gripper_max_speed` only for a gripper whose top speed differs from its profile's: it moves the top of the span, not the gripper's real speed, so it does not cap the speed; `gripper_speed_multiplier` does. Rejected unless finite and above zero; one at or below the profile's floor scales from `0`. `normalized_gripper_cmd` reads it the same way |
 | `gripper_max_force` | `235` N | Full scale used to turn the effort command interface into an rFR register fraction, from zero up: unlike speed, no floor is published for the 2F range. `normalized_gripper_cmd` reads it from the description to command the same register. rFR caps the motor current rather than the applied force — see [Commanding the gripper](#commanding-the-gripper). Command-side only, and nothing scales a state interface by it. The Hand-E description sets `185` N and the Hand-E C10's `175` N, its joint's limit. Rejected unless finite and above zero |
 | `gripper_speed_multiplier` / `gripper_force_multiplier` | `1.0` | Initial fractions published on those interfaces: of the speed range from its floor, and of `gripper_max_force` |
@@ -500,6 +501,16 @@ needs a serial port of its own, as two grippers on one port are not supported ye
 ### Activation, faults and recovery
 
 Activating the hardware component runs the gripper's reset handshake: it clears any latched fault and runs the calibration sweep. **It therefore releases any grip and moves the fingers through their full range** — activate with the workspace clear. Deactivating clears the command block including rACT, which resets the gripper and likewise releases any grip. This is what the driver has always done; the SDK exposes a conservative alternative (leave a healthy gripper alone, refuse to reset a faulted one) that is not wired up here yet.
+
+With `asynchronous_activation`, activating the component starts the reset handshake in the background and returns at once, so the component is active before the gripper is. Until the activation completes, with the fingers back at the open position:
+
+- the position state and command read the open position. It is a placeholder for where the activation ends, not a reading: the fingers close and re-open during the activation, so for about two seconds it differs from what the gripper reports,
+- `motor_current`, `object_status`, `gripper_fault` and `gripper_fault_severity` read `NaN`,
+- commands are discarded, not deferred: once the activation completes, the position command reads where the fingers settled,
+- a reactivation request starts no recovery; the activation's result answers it on `reactivate_gripper_response`, or `0.0` if the component is deactivated first,
+- deactivating, cleaning up or shutting down the component waits for the rest of the activation, which `activation_timeout` bounds, and the controller manager serves no hardware meanwhile.
+
+If the activation fails, the next `read()` returns an error.
 
 A fault can also be cleared without cycling the lifecycle state, by writing to the `<prefix>reactivate_gripper/reactivate_gripper_cmd` command interface (exposed as a GPIO on the description, and driven by `robotiq_activation_controller`, whose `reactivate_gpio` parameter names that GPIO and defaults to the unprefixed `reactivate_gripper`) — same handshake, same consequences. `reactivate_gripper_response` reads `1.0` once the recovery succeeds and `0.0` when it fails (the failure is also logged). A deactivation arriving while a recovery is in flight waits for it to finish before resetting.
 

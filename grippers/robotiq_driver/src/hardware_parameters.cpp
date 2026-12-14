@@ -53,16 +53,24 @@ constexpr const char* kSpeedMultiplierParam = "gripper_speed_multiplier";
 constexpr const char* kForceMultiplierParam = "gripper_force_multiplier";
 constexpr const char* kActivationTimeoutParam = "activation_timeout";
 constexpr const char* kUseDummyParam = "use_dummy";
+constexpr const char* kAsynchronousActivationParam = "asynchronous_activation";
 
 //! Whether \p text reads as "no". Anything else — including a bare "true" or
-//! any typo — selects the fake gripper, so the spellings people actually write
-//! have to be recognised here.
+//! any typo — turns a flag such as use_dummy on, so the spellings people
+//! actually write have to be recognised here.
 bool isFalsey(std::string text)
 {
    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char letter) {
       return static_cast<char>(std::tolower(letter));
    });
    return text.empty() || text == "0" || text == "false" || text == "no" || text == "off";
+}
+
+//! Whether the flag \p name is set: present and not false-like.
+bool flagParameter(const hardware_interface::HardwareInfo& info, const char* name)
+{
+   const auto entry = info.hardware_parameters.find(name);
+   return entry != info.hardware_parameters.end() && !isFalsey(entry->second);
 }
 
 //! Look a parameter up and convert it with \p parse. An absent parameter
@@ -219,8 +227,8 @@ GripperParameters parseParameters(const hardware_interface::HardwareInfo& info, 
          return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::duration<double>(std::stod(text)));
       });
 
-   const auto use_dummy = info.hardware_parameters.find(kUseDummyParam);
-   parameters.use_dummy = use_dummy != info.hardware_parameters.end() && !isFalsey(use_dummy->second);
+   parameters.use_dummy = flagParameter(info, kUseDummyParam);
+   parameters.asynchronous_activation = flagParameter(info, kAsynchronousActivationParam);
 
    return parameters;
 }
