@@ -47,6 +47,17 @@ ends and a relaunch is the way back. `shutdown_on_failure:=false` keeps the laun
 running in either case, for launch files that include this one next to nodes that
 should outlive the gripper.
 
+## Installation
+
+Binary packages are on the ROS apt repositories for every supported distro:
+
+```bash
+sudo apt install ros-$ROS_DISTRO-robotiq-description   # grippers: description, controllers, driver
+sudo apt install ros-$ROS_DISTRO-robotiq-tsf           # TSF-85
+```
+
+To build from source instead, see [Migrating from PickNik's ros2_robotiq_gripper](#migrating-from-pickniks-ros2_robotiq_gripper) or [Docker](#docker).
+
 ## Versioning
 
 The repository is versioned as a whole: every package carries the same version
@@ -184,7 +195,9 @@ copyright and `<author>` tags are retained; issues and support go to
 
 This repository is the maintained continuation of the PickNik package. Package names (`robotiq_driver`, `robotiq_controllers`, `robotiq_description`, `robotiq_hardware_tests`), launch files, controller names, and the `/robotiq_gripper_controller/gripper_cmd` action are all unchanged, so at the workspace level it is a drop-in replacement.
 
-**Docker (recommended):**
+**Binary packages:** `sudo apt install ros-$ROS_DISTRO-robotiq-description`. On a system with PickNik's packages installed, `sudo apt upgrade` replaces them, as both release the same package names.
+
+**Docker:**
 
 ```bash
 git clone https://github.com/robotiq/robotiq-ros.git
