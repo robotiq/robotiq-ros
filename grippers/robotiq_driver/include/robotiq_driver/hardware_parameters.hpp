@@ -121,6 +121,11 @@ struct GripperParameters
    //! Budget for the blocking activation and fault-recovery procedures; the
    //! calibration sweep dominates it.
    std::chrono::milliseconds activation_timeout{15000};
+   //! Run the activation in on_activate off the control loop, so that the
+   //! transition returns at once instead of blocking for the calibration
+   //! sweep. Off by default, as the component is then active before the
+   //! gripper is.
+   bool asynchronous_activation = false;
 
    //! Drive a simulated gripper instead of a real one, for testing without
    //! hardware. The serial settings above are then ignored.

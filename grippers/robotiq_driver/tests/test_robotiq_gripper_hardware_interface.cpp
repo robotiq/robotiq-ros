@@ -29,6 +29,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -54,6 +56,7 @@
 
 #include <rclcpp/node.hpp>
 
+#include <robotiq_driver/gripper_scaling.hpp>
 #include <robotiq_driver/hardware_interface.hpp>
 
 // Humble EOL: delete this include and the compat:: calls throughout the file.
@@ -542,6 +545,44 @@ public:
 #endif
    }
 
+   // An activation held at the gate would otherwise outlive the fixture's
+   // members, which it reads, and the base class's destructor would wait on it
+   // forever.
+   ~RecoveringGripper() override
+   {
+      releaseActivation();
+      if(activation_.valid())
+      {
+         activation_.wait();
+      }
+   }
+
+   //! Hold every activation started from now on before it touches the gripper,
+   //! until releaseActivation(): "not activated yet" and "still in flight" then
+   //! hold however the threads are scheduled.
+   void holdActivation()
+   {
+      gate_ = std::promise<void>{};
+      gate_released_ = gate_.get_future().share();
+      gate_held_ = true;
+   }
+
+   void releaseActivation()
+   {
+      if(gate_held_)
+      {
+         gate_.set_value();
+         gate_held_ = false;
+      }
+   }
+
+   //! Wait for the background activation to finish, without consuming it: the
+   //! next read() does that.
+   bool awaitActivation() const
+   {
+      return activation_.valid() && activation_.wait_for(std::chrono::seconds{30}) == std::future_status::ready;
+   }
+
    void requestRecovery() { setCommand(kReactivateGripperGpio, kReactivateCmdInterface, 1.0); }
    void writeResponse(double value) { setCommand(kReactivateGripperGpio, kReactivateResponseInterface, value); }
    std::optional<double> response() { return command(kReactivateGripperGpio, kReactivateResponseInterface); }
@@ -561,8 +602,43 @@ public:
       return recovery_.valid() && recovery_.wait_for(std::chrono::seconds{0}) == std::future_status::ready;
    }
    bool gripperActivated() const { return gripper_->getStatus().gripperStatus.activated(); }
+   bool activationInFlight() const { return activation_.valid(); }
+   double positionState() const { return gripper_position_; }
+   //! The states besides position and velocity: motor current, object status,
+   //! fault code and fault severity.
+   std::array<double, 4> otherStates() const
+   {
+      return {gripper_motor_current_, gripper_object_status_, gripper_fault_.code, gripper_fault_.severity};
+   }
+   std::optional<double> positionCommand() { return command(joint(), hardware_interface::HW_IF_POSITION); }
+   std::optional<double> reactivationRequest() { return command(kReactivateGripperGpio, kReactivateCmdInterface); }
+   //! The joint position of a fully open gripper, where an activation ends.
+   double openPosition() const
+   {
+      return jointPositionFromRegister(parameters_.profile.openPosition,
+                                       parameters_.closed_position,
+                                       parameters_.profile);
+   }
+   //! The position register a joint position maps to.
+   uint8_t positionRegister(double position) const
+   {
+      return registerFromJointPosition(position, parameters_.closed_position, parameters_.profile).value();
+   }
+
+protected:
+   void beforeActivation() const override
+   {
+      if(gate_released_.valid())
+      {
+         gate_released_.wait();
+      }
+   }
 
 private:
+   std::promise<void> gate_;
+   std::shared_future<void> gate_released_;
+   bool gate_held_ = false;
+
    const std::string& joint() const { return info_.joints[0].name; }
 
    void setCommand(const std::string& prefix, const char* name, double value)
@@ -846,6 +922,270 @@ TEST(TestRobotiqGripperHardwareInterface, ShutdownAndErrorReleaseTheGripper)
       // was released rather than left running.
       EXPECT_EQ(hardware_interface::return_type::ERROR,
                 gripper.read(rclcpp::Time{0}, rclcpp::Duration::from_seconds(0.01)));
+   }
+}
+
+namespace {
+constexpr const char* kAsynchronousActivation = R"(<param name="asynchronous_activation">true</param>)";
+
+hardware_interface::return_type readOnce(RecoveringGripper& gripper)
+{
+   return gripper.read(rclcpp::Time{0}, rclcpp::Duration::from_seconds(0.01));
+}
+
+bool allNaN(const std::array<double, 4>& values)
+{
+   return std::all_of(values.begin(), values.end(), [](double value) { return std::isnan(value); });
+}
+} // namespace
+
+/**
+ * The blocking activation fails the transition when the gripper does not
+ * activate in time. It gets no time at all here, so it times out.
+ */
+TEST(TestRobotiqGripperHardwareInterface, AFailedActivationFailsTheTransition)
+{
+   RecoveringGripper gripper;
+   const rclcpp_lifecycle::State state;
+   using CallbackReturn = RobotiqGripperHardwareInterface::CallbackReturn;
+
+   gripper.setRecoveryTimeout(std::chrono::milliseconds{0});
+   ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_configure(state));
+   EXPECT_EQ(CallbackReturn::ERROR, gripper.on_activate(state));
+   EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_cleanup(state));
+}
+
+/**
+ * With asynchronous_activation, on_activate returns before the gripper has
+ * activated, so the transition does not block the controller manager for the
+ * calibration sweep. read() completes the activation.
+ */
+TEST(TestRobotiqGripperHardwareInterface, AsynchronousActivationReturnsBeforeTheGripperActivates)
+{
+   RecoveringGripper gripper{kAsynchronousActivation};
+   const rclcpp_lifecycle::State state;
+   using CallbackReturn = RobotiqGripperHardwareInterface::CallbackReturn;
+
+   ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_configure(state));
+   gripper.holdActivation();
+   ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_activate(state));
+   EXPECT_TRUE(gripper.activationInFlight());
+   EXPECT_FALSE(gripper.gripperActivated()) << "on_activate waited for the activation";
+
+   gripper.releaseActivation();
+   ASSERT_TRUE(gripper.awaitActivation());
+   EXPECT_EQ(hardware_interface::return_type::OK, readOnce(gripper));
+   EXPECT_FALSE(gripper.activationInFlight()) << "read() did not complete the activation";
+   EXPECT_TRUE(gripper.gripperActivated());
+
+   EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_deactivate(state));
+   EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_cleanup(state));
+}
+
+/**
+ * While the activation runs, the position state and command read the open
+ * position the activation ends at, a placeholder rather than a reading: a
+ * controller activated meanwhile seeds its hold target from it. The other
+ * states read NaN, "no reading". Once the activation completes, the position
+ * command is seeded from the settled reading, replacing whatever was written
+ * meanwhile.
+ */
+TEST(TestRobotiqGripperHardwareInterface, AsynchronousActivationPublishesThePositionItEndsAt)
+{
+   RecoveringGripper gripper{kAsynchronousActivation};
+   const rclcpp_lifecycle::State state;
+   using CallbackReturn = RobotiqGripperHardwareInterface::CallbackReturn;
+
+   ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_configure(state));
+   gripper.holdActivation();
+   ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_activate(state));
+
+   for(int cycle = 0; cycle < 5; ++cycle)
+   {
+      ASSERT_EQ(hardware_interface::return_type::OK, readOnce(gripper));
+      ASSERT_TRUE(gripper.activationInFlight());
+      EXPECT_DOUBLE_EQ(gripper.openPosition(), gripper.positionState());
+      EXPECT_DOUBLE_EQ(gripper.openPosition(), gripper.positionCommand().value_or(-1.0));
+      EXPECT_TRUE(allNaN(gripper.otherStates())) << "a state other than position reported a reading";
+   }
+
+   constexpr double kClosed = 0.7929;
+   gripper.commandPosition(kClosed);
+   gripper.releaseActivation();
+   ASSERT_TRUE(gripper.awaitActivation());
+   ASSERT_EQ(hardware_interface::return_type::OK, readOnce(gripper));
+   ASSERT_FALSE(gripper.activationInFlight());
+
+   EXPECT_DOUBLE_EQ(gripper.positionState(), gripper.positionCommand().value_or(-1.0))
+      << "the position command was not seeded from the settled reading";
+   EXPECT_NE(kClosed, gripper.positionCommand().value_or(kClosed))
+      << "a command written during the activation survived it";
+
+   EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_deactivate(state));
+   EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_cleanup(state));
+}
+
+/**
+ * Reactivating after a deactivation: the states other than position do not
+ * keep the last reading of the previous activation through the new one. A
+ * controller would take it as current; the gripper controller, for one, would
+ * record a stale object status as its baseline.
+ */
+TEST(TestRobotiqGripperHardwareInterface, AnAsynchronousReactivationPublishesNoStaleReading)
+{
+   RecoveringGripper gripper{kAsynchronousActivation};
+   const rclcpp_lifecycle::State state;
+   using CallbackReturn = RobotiqGripperHardwareInterface::CallbackReturn;
+
+   ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_configure(state));
+   ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_activate(state));
+   ASSERT_TRUE(gripper.awaitActivation());
+   ASSERT_EQ(hardware_interface::return_type::OK, readOnce(gripper));
+   ASSERT_FALSE(allNaN(gripper.otherStates())) << "the first activation left no reading to go stale";
+   ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_deactivate(state));
+
+   gripper.holdActivation();
+   ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_activate(state));
+   ASSERT_EQ(hardware_interface::return_type::OK, readOnce(gripper));
+   ASSERT_TRUE(gripper.activationInFlight());
+   EXPECT_TRUE(allNaN(gripper.otherStates())) << "a reading from the previous activation was published as current";
+
+   gripper.releaseActivation();
+   EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_deactivate(state));
+   EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_cleanup(state));
+}
+
+/**
+ * write() is suppressed while the activation runs, as during a recovery, and
+ * reaches the gripper again once it completes.
+ */
+TEST(TestRobotiqGripperHardwareInterface, WriteIsSuppressedDuringAnAsynchronousActivation)
+{
+   RecoveringGripper gripper{kAsynchronousActivation};
+   const rclcpp_lifecycle::State state;
+   using CallbackReturn = RobotiqGripperHardwareInterface::CallbackReturn;
+
+   ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_configure(state));
+   gripper.holdActivation();
+   ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_activate(state));
+
+   constexpr double kClosed = 0.7929;
+   gripper.commandPosition(kClosed);
+   EXPECT_EQ(hardware_interface::return_type::OK, gripper.write(rclcpp::Time{0}, rclcpp::Duration::from_seconds(0.01)));
+   EXPECT_NE(gripper.positionRegister(kClosed), gripper.commandedPositionRegister())
+      << "write() reached the gripper during the activation";
+
+   gripper.releaseActivation();
+   ASSERT_TRUE(gripper.awaitActivation());
+   ASSERT_EQ(hardware_interface::return_type::OK, readOnce(gripper));
+   ASSERT_FALSE(gripper.activationInFlight());
+   gripper.commandPosition(kClosed);
+   EXPECT_EQ(hardware_interface::return_type::OK, gripper.write(rclcpp::Time{0}, rclcpp::Duration::from_seconds(0.01)));
+   EXPECT_EQ(gripper.positionRegister(kClosed), gripper.commandedPositionRegister())
+      << "write() did not resume after the activation";
+
+   EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_deactivate(state));
+   EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_cleanup(state));
+}
+
+/**
+ * A reactivation request arriving while the activation runs starts no
+ * recovery, since both handshakes drive rACT. The activation is the same reset
+ * handshake, so its result answers the request: the activation controller's
+ * service returns then, rather than waiting out its timeout.
+ */
+TEST(TestRobotiqGripperHardwareInterface, AReactivationRequestDuringAnAsynchronousActivationIsAnsweredByIt)
+{
+   RecoveringGripper gripper{kAsynchronousActivation};
+   const rclcpp_lifecycle::State state;
+   using CallbackReturn = RobotiqGripperHardwareInterface::CallbackReturn;
+
+   ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_configure(state));
+   gripper.holdActivation();
+   ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_activate(state));
+
+   // Pending, as the activation controller leaves it before raising the request.
+   gripper.writeResponse(2.0);
+   gripper.requestRecovery();
+   ASSERT_EQ(hardware_interface::return_type::OK, readOnce(gripper));
+   ASSERT_TRUE(gripper.activationInFlight());
+   EXPECT_FALSE(gripper.recoveryInFlight());
+   // Humble EOL: simplify to testing::IsNan, which Humble's bundled gmock does not have.
+   EXPECT_TRUE(std::isnan(gripper.reactivationRequest().value_or(0.0))) << "the request was not cleared";
+   EXPECT_EQ(2.0, gripper.response().value_or(-1.0)) << "the request was answered before the activation completed";
+
+   gripper.releaseActivation();
+   ASSERT_TRUE(gripper.awaitActivation());
+   ASSERT_EQ(hardware_interface::return_type::OK, readOnce(gripper));
+   EXPECT_EQ(1.0, gripper.response().value_or(-1.0)) << "the activation did not answer the request";
+   EXPECT_FALSE(gripper.recoveryInFlight());
+
+   EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_deactivate(state));
+   EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_cleanup(state));
+}
+
+/**
+ * An activation that fails can no longer fail the transition, which has
+ * returned; read() reports it instead, so the controller manager takes the
+ * component down as for any failed read. A reactivation request it was to
+ * answer reads 0.0. It gets no time at all here, so it times out.
+ */
+TEST(TestRobotiqGripperHardwareInterface, AFailedAsynchronousActivationFailsTheNextRead)
+{
+   RecoveringGripper gripper{kAsynchronousActivation};
+   const rclcpp_lifecycle::State state;
+   using CallbackReturn = RobotiqGripperHardwareInterface::CallbackReturn;
+
+   gripper.setRecoveryTimeout(std::chrono::milliseconds{0});
+   ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_configure(state));
+   gripper.holdActivation();
+   ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_activate(state));
+   gripper.writeResponse(2.0);
+   gripper.requestRecovery();
+   ASSERT_EQ(hardware_interface::return_type::OK, readOnce(gripper));
+
+   gripper.releaseActivation();
+   ASSERT_TRUE(gripper.awaitActivation());
+   EXPECT_EQ(hardware_interface::return_type::ERROR, readOnce(gripper));
+   EXPECT_FALSE(gripper.activationInFlight());
+   EXPECT_EQ(0.0, gripper.response().value_or(-1.0)) << "the failed activation did not answer the request";
+
+   EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_error(state));
+}
+
+/**
+ * A deactivation or cleanup arriving while the activation runs waits for it:
+ * it borrows the gripper, and racing the reset could leave the gripper
+ * activated after on_deactivate reported success. A reactivation request the
+ * activation was to answer reads 0.0, since the reset undoes the activation.
+ */
+TEST(TestRobotiqGripperHardwareInterface, DeactivationAndCleanupAwaitAnInFlightActivation)
+{
+   const rclcpp_lifecycle::State state;
+   using CallbackReturn = RobotiqGripperHardwareInterface::CallbackReturn;
+
+   for(const bool deactivate : {true, false})
+   {
+      RecoveringGripper gripper{kAsynchronousActivation};
+      ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_configure(state));
+      gripper.holdActivation();
+      ASSERT_EQ(CallbackReturn::SUCCESS, gripper.on_activate(state));
+      gripper.writeResponse(2.0);
+      gripper.requestRecovery();
+      ASSERT_EQ(hardware_interface::return_type::OK, readOnce(gripper));
+      ASSERT_TRUE(gripper.activationInFlight());
+
+      // Released, not finished: the transitions below have to wait for it.
+      gripper.releaseActivation();
+      if(deactivate)
+      {
+         EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_deactivate(state));
+         EXPECT_FALSE(gripper.activationInFlight()) << "on_deactivate returned with the activation outstanding";
+         EXPECT_FALSE(gripper.gripperActivated());
+         EXPECT_EQ(0.0, gripper.response().value_or(-1.0)) << "the deactivation did not answer the request";
+      }
+      EXPECT_EQ(CallbackReturn::SUCCESS, gripper.on_cleanup(state));
+      EXPECT_FALSE(gripper.activationInFlight()) << "on_cleanup returned with the activation outstanding";
    }
 }
 

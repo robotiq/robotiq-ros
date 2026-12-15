@@ -29,6 +29,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -283,15 +284,19 @@ TEST(HardwareParameters, AnUnknownProfileIsFatal)
                 std::invalid_argument);
 }
 
+// The spellings a flag parameter reads as off and as on, shared by every flag
+// so that they cannot drift apart.
+constexpr std::array<const char*, 7> kFalseLikeSpellings{"false", "False", "FALSE", "0", "no", "off", ""};
+constexpr std::array<const char*, 4> kNotFalseLikeSpellings{"true", "True", "1", "yes"};
+
 TEST(HardwareParameters, UseDummyDefaultsOff)
 {
    EXPECT_FALSE(parseParameters(info_with(), logger()).use_dummy);
-   EXPECT_FALSE(parseParameters(info_with({{"use_dummy", "false"}}), logger()).use_dummy);
 }
 
 TEST(HardwareParameters, WhenUseDummyIsFalseLike_thenTheRealGripperIsUsed)
 {
-   for(const char* spelling : {"false", "False", "FALSE", "0", "no", "off", ""})
+   for(const char* spelling : kFalseLikeSpellings)
    {
       EXPECT_FALSE(parseParameters(info_with({{"use_dummy", spelling}}), logger()).use_dummy)
          << "'" << spelling << "' should not select the fake gripper";
@@ -300,9 +305,34 @@ TEST(HardwareParameters, WhenUseDummyIsFalseLike_thenTheRealGripperIsUsed)
 
 TEST(HardwareParameters, WhenUseDummyIsNotFalseLike_thenTheDummyIsUsed)
 {
-   EXPECT_TRUE(parseParameters(info_with({{"use_dummy", "true"}}), logger()).use_dummy);
-   EXPECT_TRUE(parseParameters(info_with({{"use_dummy", "True"}}), logger()).use_dummy);
-   EXPECT_TRUE(parseParameters(info_with({{"use_dummy", "1"}}), logger()).use_dummy);
-   EXPECT_TRUE(parseParameters(info_with({{"use_dummy", "yes"}}), logger()).use_dummy);
+   for(const char* spelling : kNotFalseLikeSpellings)
+   {
+      EXPECT_TRUE(parseParameters(info_with({{"use_dummy", spelling}}), logger()).use_dummy)
+         << "'" << spelling << "' should select the fake gripper";
+   }
+}
+
+TEST(HardwareParameters, AsynchronousActivationDefaultsOff)
+{
+   EXPECT_FALSE(parseParameters(info_with(), logger()).asynchronous_activation);
+}
+
+TEST(HardwareParameters, AsynchronousActivationIsOffWhenParameterIsFalseLike)
+{
+   for(const char* spelling : kFalseLikeSpellings)
+   {
+      EXPECT_FALSE(
+         parseParameters(info_with({{"asynchronous_activation", spelling}}), logger()).asynchronous_activation)
+         << "'" << spelling << "' should keep the activation blocking";
+   }
+}
+
+TEST(HardwareParameters, AsynchronousActivationIsOnWhenParameterIsNotFalseLike)
+{
+   for(const char* spelling : kNotFalseLikeSpellings)
+   {
+      EXPECT_TRUE(parseParameters(info_with({{"asynchronous_activation", spelling}}), logger()).asynchronous_activation)
+         << "'" << spelling << "' should activate asynchronously";
+   }
 }
 } // namespace robotiq_driver::test

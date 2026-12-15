@@ -40,6 +40,7 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -163,6 +164,8 @@ public:
 
    /**
     * Reset and activate the gripper, blocking until it reports completion.
+    * With asynchronous_activation, start that off the control loop and return
+    * at once instead; read() then completes the activation.
     *
     * @param previous_state Unconfigured, Inactive, Active or Finalized.
     * @returns CallbackReturn::SUCCESS or CallbackReturn::ERROR.
@@ -211,6 +214,15 @@ protected:
    // destroyed.
    std::future<Robotiq::ActivationResult> recovery_;
 
+   // The activation started by on_activate with asynchronous_activation, until
+   // read() consumes the exchange it settled on; nullopt when it failed.
+   // Declared after gripper_ for the same reason as recovery_.
+   std::future<std::optional<Robotiq::StampedExchange>> activation_;
+
+   // Called first thing by every activation, on the thread that runs it. Empty;
+   // a test overrides it to hold the activation at a point it chooses.
+   virtual void beforeActivation() const {}
+
    static constexpr double NO_NEW_CMD_ = std::numeric_limits<double>::quiet_NaN();
 
    double gripper_position_ = 0.0;
@@ -258,6 +270,24 @@ protected:
    double gripper_speed_ = 0.0;
 
 private:
+   // The reset handshake, then the move to the open position, starting from
+   // \p command. Touches no member but gripper_ and parameters_, so it can run
+   // off the control loop. Returns the exchange the move settled on, carrying
+   // the command that was sent; nullopt when the gripper did not activate in
+   // time.
+   std::optional<Robotiq::StampedExchange> activateGripper(Robotiq::GripperCommand command) const;
+
+   // Seed the states and the position command from \p settled.
+   void applyActivation(const Robotiq::StampedExchange& settled);
+
+   // Answer a reactivation request that arrived during an asynchronous
+   // activation with that activation's result: it is the same reset handshake.
+   void answerReactivationRequest(bool activated);
+
+   // Set by read() when a reactivation request arrives during an asynchronous
+   // activation, until that activation answers it.
+   bool reactivation_requested_during_activation_ = false;
+
    // From Jazzy on the framework owns the interface values, and these copy them
    // to and from the members above. Humble binds the members by address, so
    // there they do nothing.
